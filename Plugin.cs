@@ -4,6 +4,7 @@ using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using HarmonyLib;
+using NuclearOption.PhysicalHUD;
 using Rewired;
 using UnityEngine;
 using TMPro;
@@ -130,8 +131,9 @@ public class AirbrakePlugin : BaseUnityPlugin
         }
     }
 
-    // Vanilla only writes "AIRBRAKE" into the throttle gauge when throttle == 0. Show it whenever
-    // the local airbrake is actually open, and restore the normal reading once it closes.
+    // Vanilla writes "AIRBRAKE" into the throttle gauge based on throttle == 0. Make it follow the
+    // real airbrake instead: shown whenever it is open, and not shown at idle while it is closed.
+    // The game has two HUDs with separate gauges: ThrottleGauge (flat) and PhysicalThrottleGauge (3D).
     [HarmonyPatch(typeof(ThrottleGauge), "Refresh")]
     [HarmonyPriority(Priority.Last)]
     static class ThrottleGaugeAirbrakeText
@@ -157,6 +159,51 @@ public class AirbrakePlugin : BaseUnityPlugin
                 else if (showing.Remove(__instance))
                 {
                     f_prev.SetValue(__instance, -1f); // force the gauge to redraw its normal text next frame
+                }
+                else if (cfgEnabled.Value && cfgHudText.Value && !localBrakeOpen
+                         && ac != null && ac == GetLocalAircraft()
+                         && f_reading.GetValue(__instance) is TextMeshProUGUI idle && idle.text == "AIRBRAKE")
+                {
+                    idle.text = "0%";
+                }
+            }
+            catch { }
+        }
+    }
+
+    [HarmonyPatch(typeof(PhysicalThrottleGauge), "Refresh")]
+    [HarmonyPriority(Priority.Last)]
+    static class PhysicalThrottleGaugeAirbrakeText
+    {
+        static readonly FieldInfo f_reading = AccessTools.Field(typeof(PhysicalThrottleGauge), "throttleReading");
+        static readonly FieldInfo f_aircraft = AccessTools.Field(typeof(PhysicalThrottleGauge), "aircraft");
+        static readonly FieldInfo f_textPrev = AccessTools.Field(typeof(PhysicalThrottleGauge), "textThrottlePrev");
+        static readonly FieldInfo f_textMode = AccessTools.Field(typeof(PhysicalThrottleGauge), "lastTextMode");
+        static readonly HashSet<PhysicalThrottleGauge> showing = new HashSet<PhysicalThrottleGauge>();
+
+        static void Postfix(PhysicalThrottleGauge __instance)
+        {
+            try
+            {
+                var ac = f_aircraft.GetValue(__instance) as Aircraft;
+                bool active = cfgEnabled.Value && cfgHudText.Value && ac != null && ac == GetLocalAircraft();
+                if (active && localBrakeOpen)
+                {
+                    if (f_reading.GetValue(__instance) is TextMeshPro txt) txt.text = "AIRBRAKE";
+                    showing.Add(__instance);
+                }
+                else if (showing.Remove(__instance))
+                {
+                    // Force the gauge to redraw its normal text on the next refresh.
+                    f_textMode.SetValue(__instance, int.MinValue);
+                    f_textPrev.SetValue(__instance, -1f);
+                }
+                else if (active && f_textPrev.GetValue(__instance) is float shown && shown >= 0f && shown <= 0.001f
+                         && f_reading.GetValue(__instance) is TextMeshPro idle && idle.text == "AIRBRAKE")
+                {
+                    // Idle text comes from either the gauge's own zero-throttle check or, on some
+                    // aircraft, a throttle region named "AIRBRAKE", so match on the text itself.
+                    idle.text = "0%";
                 }
             }
             catch { }
