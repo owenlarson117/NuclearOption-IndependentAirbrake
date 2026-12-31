@@ -13,7 +13,7 @@ using System.Collections.Generic;
 // IndependentAirbrake — Nuclear Option
 // Vanilla deploys the airbrake only while throttle == 0 (pull past idle). This mod gives the
 // airbrake its own control (keyboard key and/or any joystick button) so it works at any throttle.
-[BepInPlugin("com.local.independentairbrake", "IndependentAirbrake", "1.0.0")]
+[BepInPlugin("com.local.independentairbrake", "IndependentAirbrake", "1.0.1")]
 public class AirbrakePlugin : BaseUnityPlugin
 {
     internal static ManualLogSource Log;
@@ -69,7 +69,7 @@ public class AirbrakePlugin : BaseUnityPlugin
     internal static Aircraft GetLocalAircraft()
     {
         try { return GameManager.GetLocalAircraft(out var ac) ? ac : null; }
-        catch { return null; }
+        catch (Exception e) { LogErrorOnce("Local aircraft lookup", e); return null; }
     }
 
     // Mark the game version so modded clients only match with each other in multiplayer
@@ -84,42 +84,91 @@ public class AirbrakePlugin : BaseUnityPlugin
         }
     }
 
+    // Reports a patch's first error and stays quiet after that, so a game update that breaks
+    // something shows up in the log without flooding it every frame.
+    static readonly HashSet<string> loggedErrors = new HashSet<string>();
+    internal static void LogErrorOnce(string where, Exception e)
+    {
+        if (loggedErrors.Add(where))
+            Log?.LogError($"{where} failed (logged once, later errors here are hidden): {e}");
+    }
+
+    // Looks up a patch's private game fields before Harmony applies it. If a game update renamed or
+    // retyped one, log it and return false, which makes Harmony skip just that patch.
+    static bool BindFields(string where, Action bind)
+    {
+        try { bind(); return true; }
+        catch (Exception e) { LogErrorOnce(where + " setup", e); return false; }
+    }
+
+    static bool BrakeWanted(ControlInputs inputs) =>
+        brakeRequested || (cfgIdleAirbrake.Value && inputs.throttle == 0f);
+
+    // The real throttle, held while a patched game method runs with a stand-in value.
+    // The default value means "nothing swapped", so Restore is always safe to call, even twice.
+    struct ThrottleSwap
+    {
+        ControlInputs inputs;
+        float realThrottle;
+
+        public bool Active => inputs != null;
+
+        public void Begin(ControlInputs target, bool open)
+        {
+            inputs = target;
+            realThrottle = target.throttle;
+            // 0 => brake opens; any non-zero value => brake closes.
+            target.throttle = open ? 0f : 1f;
+        }
+
+        public void Restore()
+        {
+            if (inputs == null) return;
+            inputs.throttle = realThrottle;
+            inputs = null;
+        }
+    }
+
     // Airbrake.Update opens the brake while controlInputs.throttle == 0 and closes it otherwise.
     // For the local player's aircraft, feed it the dedicated airbrake control instead, restoring
     // the real throttle right after so nothing else sees the change.
     [HarmonyPatch(typeof(Airbrake), "Update")]
     static class AirbrakeUpdatePatch
     {
-        static readonly FieldInfo f_inputs = AccessTools.Field(typeof(Airbrake), "controlInputs");
-        static readonly FieldInfo f_aircraft = AccessTools.Field(typeof(Airbrake), "attachedAircraft");
-        static readonly FieldInfo f_open = AccessTools.Field(typeof(Airbrake), "openAmount");
+        static AccessTools.FieldRef<Airbrake, ControlInputs> inputsOf;
+        static AccessTools.FieldRef<Airbrake, Aircraft> aircraftOf;
+        static AccessTools.FieldRef<Airbrake, float> openAmountOf;
         static bool loggedOpen;
 
-        static void Prefix(Airbrake __instance, out float __state)
+        static bool Prepare() => BindFields("Airbrake patch", () =>
         {
-            __state = float.NaN;
-            if (!cfgEnabled.Value) return;
+            inputsOf = AccessTools.FieldRefAccess<Airbrake, ControlInputs>("controlInputs");
+            aircraftOf = AccessTools.FieldRefAccess<Airbrake, Aircraft>("attachedAircraft");
+            openAmountOf = AccessTools.FieldRefAccess<Airbrake, float>("openAmount");
+        });
+
+        static void Prefix(Airbrake __instance, out ThrottleSwap __state)
+        {
+            __state = default;
             try
             {
-                var ac = f_aircraft.GetValue(__instance) as Aircraft;
+                if (!cfgEnabled.Value) return;
+                var ac = aircraftOf(__instance);
                 if (ac == null || ac != GetLocalAircraft()) return;
-                if (!(f_inputs.GetValue(__instance) is ControlInputs inputs)) return;
-
-                __state = inputs.throttle;
-                bool idle = inputs.throttle == 0f && cfgIdleAirbrake.Value;
-                // 0 => brake opens; any non-zero value => brake closes.
-                inputs.throttle = (brakeRequested || idle) ? 0f : 1f;
+                var inputs = inputsOf(__instance);
+                if (inputs == null) return;
+                __state.Begin(inputs, BrakeWanted(inputs));
             }
-            catch { __state = float.NaN; }
+            catch (Exception e) { __state.Restore(); LogErrorOnce("Airbrake patch", e); }
         }
 
-        static void Postfix(Airbrake __instance, float __state)
+        static void Postfix(Airbrake __instance, ref ThrottleSwap __state)
         {
-            if (float.IsNaN(__state)) return;
+            if (!__state.Active) return;
+            __state.Restore();
             try
             {
-                if (f_inputs.GetValue(__instance) is ControlInputs inputs) inputs.throttle = __state;
-                bool open = (float)f_open.GetValue(__instance) > 0f;
+                bool open = openAmountOf(__instance) > 0f;
                 localBrakeOpen = open;
                 if (open != loggedOpen)
                 {
@@ -127,47 +176,117 @@ public class AirbrakePlugin : BaseUnityPlugin
                     Log.LogInfo(open ? "Airbrake deploying" : "Airbrake retracted");
                 }
             }
-            catch { }
+            catch (Exception e) { LogErrorOnce("Airbrake patch", e); }
         }
+
+        // Runs even when Update or another mod's patch throws, which skips the Postfix. The original
+        // error still reaches the game's log; this only makes sure the real throttle comes back.
+        static void Finalizer(ref ThrottleSwap __state) => __state.Restore();
     }
+
+    // Most aircraft brake by splitting their control surfaces (ControlSurface.maxSplit > 0) rather than
+    // with a separate Airbrake part. UpdateJobFields copies controlInputs.throttle into the Burst job,
+    // which splits the surfaces only while that copy == 0. Feed it the airbrake control the same way.
+    [HarmonyPatch(typeof(ControlSurface), "UpdateJobFields")]
+    static class ControlSurfaceSplitPatch
+    {
+        static AccessTools.FieldRef<ControlSurface, ControlInputs> inputsOf;
+        static AccessTools.FieldRef<ControlSurface, float> maxSplitOf;
+        static Aircraft cachedAc;
+        static ControlInputs cachedInputs;
+        static bool loggedOpen;
+
+        static bool Prepare() => BindFields("Control surface patch", () =>
+        {
+            inputsOf = AccessTools.FieldRefAccess<ControlSurface, ControlInputs>("controlInputs");
+            maxSplitOf = AccessTools.FieldRefAccess<ControlSurface, float>("maxSplit");
+        });
+
+        static void Prefix(ControlSurface __instance, out ThrottleSwap __state)
+        {
+            __state = default;
+            try
+            {
+                if (!cfgEnabled.Value) return;
+                if (maxSplitOf(__instance) <= 0f) return;
+                var ac = GetLocalAircraft();
+                if (ac == null) return;
+                if (ac != cachedAc) { cachedAc = ac; cachedInputs = ac.GetInputs(); }
+                var inputs = inputsOf(__instance);
+                if (inputs == null || inputs != cachedInputs) return;
+
+                bool open = BrakeWanted(inputs);
+                __state.Begin(inputs, open);
+
+                splitBrakeOpen = open;
+                splitBrakeFrame = Time.frameCount;
+                if (open != loggedOpen)
+                {
+                    loggedOpen = open;
+                    Log.LogInfo(open ? "Airbrake deploying (split control surfaces)" : "Airbrake retracted (split control surfaces)");
+                }
+            }
+            catch (Exception e) { __state.Restore(); LogErrorOnce("Control surface patch", e); }
+        }
+
+        static void Postfix(ref ThrottleSwap __state) => __state.Restore();
+
+        // Same safety net as the Airbrake patch: runs even when the Postfix is skipped by an error.
+        static void Finalizer(ref ThrottleSwap __state) => __state.Restore();
+    }
+
+    internal static bool splitBrakeOpen;
+    internal static int splitBrakeFrame = -100;
+    internal static bool BrakeShowing =>
+        localBrakeOpen || (splitBrakeOpen && Time.frameCount - splitBrakeFrame < 30);
+
+    const string BRAKE_TEXT = "AIRBRAKE";
 
     // Vanilla writes "AIRBRAKE" into the throttle gauge based on throttle == 0. Make it follow the
     // real airbrake instead: shown whenever it is open, and not shown at idle while it is closed.
-    // The game has two HUDs with separate gauges: ThrottleGauge (flat) and PhysicalThrottleGauge (3D).
+    // The game has two HUDs with separate gauges, ThrottleGauge (flat) and PhysicalThrottleGauge (3D),
+    // and both use this. Returns true when the brake text just ended and the gauge must redraw itself.
+    static bool UpdateBrakeText<TGauge>(TGauge gauge, HashSet<TGauge> showing, Aircraft ac, TMP_Text reading, bool atIdle)
+    {
+        bool active = cfgEnabled.Value && cfgHudText.Value && ac != null && ac == GetLocalAircraft();
+        if (active && BrakeShowing)
+        {
+            if (reading != null) reading.text = BRAKE_TEXT;
+            showing.Add(gauge);
+            return false;
+        }
+        if (showing.Remove(gauge)) return true;
+
+        // Idle text comes from either the gauge's own zero-throttle check or, on some aircraft, a
+        // throttle region named "AIRBRAKE", so match on the text itself.
+        if (active && atIdle && reading != null && reading.text == BRAKE_TEXT) reading.text = "0%";
+        return false;
+    }
+
     [HarmonyPatch(typeof(ThrottleGauge), "Refresh")]
     [HarmonyPriority(Priority.Last)]
     static class ThrottleGaugeAirbrakeText
     {
-        static readonly FieldInfo f_reading = AccessTools.Field(typeof(ThrottleGauge), "throttleReading");
-        static readonly FieldInfo f_aircraft = AccessTools.Field(typeof(ThrottleGauge), "aircraft");
-        static readonly FieldInfo f_prev = AccessTools.Field(typeof(ThrottleGauge), "throttlePrev");
+        static AccessTools.FieldRef<ThrottleGauge, TextMeshProUGUI> readingOf;
+        static AccessTools.FieldRef<ThrottleGauge, Aircraft> aircraftOf;
+        static AccessTools.FieldRef<ThrottleGauge, float> throttlePrevOf;
         static readonly HashSet<ThrottleGauge> showing = new HashSet<ThrottleGauge>();
+
+        static bool Prepare() => BindFields("Flat HUD patch", () =>
+        {
+            readingOf = AccessTools.FieldRefAccess<ThrottleGauge, TextMeshProUGUI>("throttleReading");
+            aircraftOf = AccessTools.FieldRefAccess<ThrottleGauge, Aircraft>("aircraft");
+            throttlePrevOf = AccessTools.FieldRefAccess<ThrottleGauge, float>("throttlePrev");
+        });
 
         static void Postfix(ThrottleGauge __instance)
         {
             try
             {
-                var ac = f_aircraft.GetValue(__instance) as Aircraft;
-                bool want = cfgEnabled.Value && cfgHudText.Value && localBrakeOpen
-                            && ac != null && ac == GetLocalAircraft();
-                if (want)
-                {
-                    if (f_reading.GetValue(__instance) is TextMeshProUGUI txt && txt.text != "AIRBRAKE")
-                        txt.text = "AIRBRAKE";
-                    showing.Add(__instance);
-                }
-                else if (showing.Remove(__instance))
-                {
-                    f_prev.SetValue(__instance, -1f); // force the gauge to redraw its normal text next frame
-                }
-                else if (cfgEnabled.Value && cfgHudText.Value && !localBrakeOpen
-                         && ac != null && ac == GetLocalAircraft()
-                         && f_reading.GetValue(__instance) is TextMeshProUGUI idle && idle.text == "AIRBRAKE")
-                {
-                    idle.text = "0%";
-                }
+                if (UpdateBrakeText(__instance, showing, aircraftOf(__instance), readingOf(__instance), true))
+                    throttlePrevOf(__instance) = -1f; // redraw the normal text next frame
             }
-            catch { }
+            catch (Exception e) { LogErrorOnce("Flat HUD patch", e); }
         }
     }
 
@@ -175,38 +294,33 @@ public class AirbrakePlugin : BaseUnityPlugin
     [HarmonyPriority(Priority.Last)]
     static class PhysicalThrottleGaugeAirbrakeText
     {
-        static readonly FieldInfo f_reading = AccessTools.Field(typeof(PhysicalThrottleGauge), "throttleReading");
-        static readonly FieldInfo f_aircraft = AccessTools.Field(typeof(PhysicalThrottleGauge), "aircraft");
-        static readonly FieldInfo f_textPrev = AccessTools.Field(typeof(PhysicalThrottleGauge), "textThrottlePrev");
-        static readonly FieldInfo f_textMode = AccessTools.Field(typeof(PhysicalThrottleGauge), "lastTextMode");
+        static AccessTools.FieldRef<PhysicalThrottleGauge, TextMeshPro> readingOf;
+        static AccessTools.FieldRef<PhysicalThrottleGauge, Aircraft> aircraftOf;
+        static AccessTools.FieldRef<PhysicalThrottleGauge, float> textThrottlePrevOf;
+        static AccessTools.FieldRef<PhysicalThrottleGauge, int> lastTextModeOf;
         static readonly HashSet<PhysicalThrottleGauge> showing = new HashSet<PhysicalThrottleGauge>();
+
+        static bool Prepare() => BindFields("3D HUD patch", () =>
+        {
+            readingOf = AccessTools.FieldRefAccess<PhysicalThrottleGauge, TextMeshPro>("throttleReading");
+            aircraftOf = AccessTools.FieldRefAccess<PhysicalThrottleGauge, Aircraft>("aircraft");
+            textThrottlePrevOf = AccessTools.FieldRefAccess<PhysicalThrottleGauge, float>("textThrottlePrev");
+            lastTextModeOf = AccessTools.FieldRefAccess<PhysicalThrottleGauge, int>("lastTextMode");
+        });
 
         static void Postfix(PhysicalThrottleGauge __instance)
         {
             try
             {
-                var ac = f_aircraft.GetValue(__instance) as Aircraft;
-                bool active = cfgEnabled.Value && cfgHudText.Value && ac != null && ac == GetLocalAircraft();
-                if (active && localBrakeOpen)
+                float shown = textThrottlePrevOf(__instance);
+                bool atIdle = shown >= 0f && shown <= 0.001f;
+                if (UpdateBrakeText(__instance, showing, aircraftOf(__instance), readingOf(__instance), atIdle))
                 {
-                    if (f_reading.GetValue(__instance) is TextMeshPro txt) txt.text = "AIRBRAKE";
-                    showing.Add(__instance);
-                }
-                else if (showing.Remove(__instance))
-                {
-                    // Force the gauge to redraw its normal text on the next refresh.
-                    f_textMode.SetValue(__instance, int.MinValue);
-                    f_textPrev.SetValue(__instance, -1f);
-                }
-                else if (active && f_textPrev.GetValue(__instance) is float shown && shown >= 0f && shown <= 0.001f
-                         && f_reading.GetValue(__instance) is TextMeshPro idle && idle.text == "AIRBRAKE")
-                {
-                    // Idle text comes from either the gauge's own zero-throttle check or, on some
-                    // aircraft, a throttle region named "AIRBRAKE", so match on the text itself.
-                    idle.text = "0%";
+                    lastTextModeOf(__instance) = int.MinValue; // redraw the normal text on the next refresh
+                    textThrottlePrevOf(__instance) = -1f;
                 }
             }
-            catch { }
+            catch (Exception e) { LogErrorOnce("3D HUD patch", e); }
         }
     }
 }
@@ -233,9 +347,10 @@ public class AirbrakeRunner : MonoBehaviour
             if (binding) { PollBinding(); AirbrakePlugin.brakeRequested = false; return; }
 
             var ac = AirbrakePlugin.GetLocalAircraft();
-            if (ac != lastAircraft) { lastAircraft = ac; toggleState = false; prevPressed = false; AirbrakePlugin.localBrakeOpen = false; }
+            if (ac != lastAircraft) { lastAircraft = ac; toggleState = false; prevPressed = false; AirbrakePlugin.localBrakeOpen = false; AirbrakePlugin.splitBrakeOpen = false; }
 
             bool pressed = KeyHeld() || JoyHeld();
+            if (pressed && !prevPressed) AirbrakePlugin.Log.LogInfo("Airbrake control pressed");
             if (AirbrakePlugin.cfgMode.Value == "Toggle")
             {
                 if (pressed && !prevPressed) toggleState = !toggleState;

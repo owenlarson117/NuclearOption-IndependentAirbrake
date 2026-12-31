@@ -1,0 +1,17 @@
+{
+  "id": "IndependentAirbrake",
+  "displayName": "Independent Airbrake",
+  "description": "Gives the airbrake its own key or joystick button so it works at any throttle, not only at idle. Modded clients only match each other in the lobby browser (Application.version marker).",
+  "tags": ["QoL"],
+  "urls": [
+    { "name": "info", "url": "https://github.com/owenlarson117/NuclearOption-IndependentAirbrake" },
+    { "name": "source", "url": "https://github.com/owenlarson117/NuclearOption-IndependentAirbrake" }
+  ],
+  "authors": ["owenlarson117"],
+  "isClientOrServer": "Client",
+  "githubOwner": "owenlarson117",
+  "githubRepoName": "NuclearOption-IndependentAirbrake",
+  "autoUpdateArtifacts": "True",
+  "releaseAssetName": "IndependentAirbrake.zip",
+  "isAiAssisted": "True"
+}
