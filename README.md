@@ -27,8 +27,8 @@ Settings: `BepInEx/config/com.local.independentairbrake.cfg`.
 `dotnet build -c Release`. The .csproj references the game's DLLs from the default Steam install path.
 
 ## Changelog
-- **1.0.1**: airbrake also works on aircraft that brake by splitting their control surfaces. Built against
-  and flight-tested on Nuclear Option 0.35.4.
+- **1.0.1**: airbrake also works on aircraft that brake by splitting their control surfaces. Built for
+  Nuclear Option 0.35.4. Flight-tested on the Revoker and Mercator; split-surface braking not flight-tested yet.
 - **1.0.0**: first version.
 
 ## AI use
