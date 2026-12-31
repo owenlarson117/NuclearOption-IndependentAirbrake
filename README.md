@@ -28,13 +28,13 @@ Settings: `BepInEx/config/com.local.independentairbrake.cfg`.
 
 ## Changelog
 - **1.0.1**: airbrake also works on aircraft that brake by splitting their control surfaces. Built against
-  Nuclear Option 0.35.4; not flight-tested yet.
+  and flight-tested on Nuclear Option 0.35.4.
 - **1.0.0**: first version.
 
-## AI assistance
+## AI use
 
-This mod was developed with substantial AI assistance (agentic coding tools). It is declared as AI-assisted in its
-NOMNOM listing, as the registry's submission policy requires. All source is in this repository.
+AI was used to generate the code, as C# is not my area of expertise. I reviewed every line, and edited and audited
+the code myself. The mod is declared as AI-assisted in its NOMNOM listing, and all source is in this repository.
 
 ## License
 
