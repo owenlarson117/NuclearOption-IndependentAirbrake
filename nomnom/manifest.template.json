@@ -12,6 +12,6 @@
   "githubOwner": "owenlarson117",
   "githubRepoName": "NuclearOption-IndependentAirbrake",
   "autoUpdateArtifacts": "True",
-  "releaseAssetName": "IndependentAirbrake.zip",
+  "releaseAssetName": "IndependentAirbrake.dll",
   "isAiAssisted": "True"
 }
