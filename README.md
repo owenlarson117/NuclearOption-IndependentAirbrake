@@ -28,8 +28,8 @@ Settings: `BepInEx/config/com.local.independentairbrake.cfg`.
 
 ## Changelog
 - **1.0.1**: airbrake also works on aircraft that brake by splitting their control surfaces. Built for
-  Nuclear Option 0.35.4. Flight-tested on the Revoker, Mercator (separate airbrake) and
-  Darkreach (split surfaces).
+  Nuclear Option 0.35.4. Flight-tested on every aircraft with a brake: Revoker, Mercator, Vortex,
+  Compass and Vagrant (separate airbrake), Darkreach, Brawler, Ifrit and AB-4 (split surfaces).
 - **1.0.0**: first version.
 
 ## AI use
